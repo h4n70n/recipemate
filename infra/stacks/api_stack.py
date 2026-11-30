@@ -367,7 +367,7 @@ class ApiStack(Stack):
             open=False,  # Security group already permits port 80.
         )
 
-        http_listener.add_targets(
+        self._target_group = http_listener.add_targets(
             "FlaskServiceTarget",
             port=5000,
             protocol=elbv2.ApplicationProtocol.HTTP,
@@ -464,3 +464,10 @@ class ApiStack(Stack):
     def api(self) -> apigwv2.HttpApi:
         """The API Gateway HTTP API fronting the Fargate service."""
         return self._api
+
+    @property
+    def target_group(self) -> elbv2.ApplicationTargetGroup:
+        """The ALB target group in front of the Fargate service, used by
+        PipelineStack's backend-deploy stage to poll for healthy targets
+        after a service update."""
+        return self._target_group

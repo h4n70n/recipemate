@@ -23,6 +23,7 @@ from stacks.auth_stack import AuthStack
 from stacks.cache_stack import CacheStack
 from stacks.database_stack import DatabaseStack
 from stacks.pipeline_oidc_stack import PipelineOidcStack
+from stacks.pipeline_stack import PipelineStack
 from stacks.queue_stack import QueueStack
 from stacks.secrets_stack import SecretsStack
 from stacks.storage_stack import StorageStack
@@ -95,6 +96,27 @@ web_stack = WebStack(app, f"{prefix}-Web", env=cdk_env)
 # createOidcProvider); the role ARN is emitted for the GitHub secret.
 pipeline_oidc_stack = PipelineOidcStack(
     app, f"{prefix}-PipelineOidc", env=cdk_env
+)
+
+# Unified CodePipeline: builds + tests + deploys both backend and frontend on
+# every push to `main`. GitHub stays source-only (CodeStarConnections source
+# action) — no deploy credentials or deploy job live in GitHub Actions
+# anymore (TASK-8.4). The prod pipeline additionally gates both deploy stages
+# behind a manual approval action.
+pipeline_stack = PipelineStack(
+    app,
+    f"{prefix}-Pipeline",
+    env=cdk_env,
+    ecr_repo=api_stack.ecr_repo,
+    ecs_cluster=api_stack.cluster,
+    ecs_service=api_stack.service,
+    alb_target_group=api_stack.target_group,
+    db_secret=database_stack.secret,
+    db_vpc=database_stack.vpc,
+    web_bucket=web_stack.bucket,
+    web_distribution_id=web_stack.distribution.distribution_id,
+    env_name=config.name,
+    require_approval=(config.name == "prod"),
 )
 
 app.synth()

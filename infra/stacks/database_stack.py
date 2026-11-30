@@ -70,6 +70,48 @@ class DatabaseStack(Stack):
         )
 
         # ------------------------------------------------------------------ #
+        # VPC endpoints — this VPC has no NAT gateway or IGW (fully isolated #
+        # subnets), so anything placed in it (e.g. the TASK-8.4 pipeline's   #
+        # migration CodeBuild job) has no route to AWS public endpoints.     #
+        # These interface/gateway endpoints are provisioned here, on the     #
+        # VPC's own owning stack, rather than by a consumer stack, to avoid  #
+        # a cross-stack cyclic reference (a consumer stack adding to this    #
+        # VPC while also depending on it elsewhere).                         #
+        # ------------------------------------------------------------------ #
+        self._endpoint_sg = ec2.SecurityGroup(
+            self,
+            "VpcEndpointSecurityGroup",
+            vpc=self._vpc,
+            description="Allow VPC-internal HTTPS to interface endpoints",
+            allow_all_outbound=True,
+        )
+        self._endpoint_sg.add_ingress_rule(
+            peer=ec2.Peer.ipv4(self._vpc.vpc_cidr_block),
+            connection=ec2.Port.tcp(443),
+            description="HTTPS from VPC CIDR to interface endpoints",
+        )
+        isolated_subnets = ec2.SubnetSelection(
+            subnet_type=ec2.SubnetType.PRIVATE_ISOLATED
+        )
+        self._vpc.add_gateway_endpoint(
+            "S3Endpoint", service=ec2.GatewayVpcEndpointAwsService.S3
+        )
+        for name, service in (
+            ("SecretsManagerEndpoint", ec2.InterfaceVpcEndpointAwsService.SECRETS_MANAGER),
+            ("EcsEndpoint", ec2.InterfaceVpcEndpointAwsService.ECS),
+            ("ElbEndpoint", ec2.InterfaceVpcEndpointAwsService.ELASTIC_LOAD_BALANCING),
+            ("CloudWatchLogsEndpoint", ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS),
+            ("StsEndpoint", ec2.InterfaceVpcEndpointAwsService.STS),
+            ("CodeBuildEndpoint", ec2.InterfaceVpcEndpointAwsService.CODEBUILD),
+        ):
+            self._vpc.add_interface_endpoint(
+                name,
+                service=service,
+                subnets=isolated_subnets,
+                security_groups=[self._endpoint_sg],
+            )
+
+        # ------------------------------------------------------------------ #
         # RDS PostgreSQL 15 instance                                          #
         # ------------------------------------------------------------------ #
         # multi_az defaults to False (staging); callers can override via CDK
@@ -137,6 +179,13 @@ class DatabaseStack(Stack):
     def vpc(self) -> ec2.Vpc:
         """The VPC that contains the database."""
         return self._vpc
+
+    @property
+    def db_security_group(self) -> ec2.SecurityGroup:
+        """The security group guarding the RDS instance (port 5432). The
+        pipeline's migration CodeBuild job is granted ingress on this group
+        so ``alembic upgrade head`` can reach the database."""
+        return self._db_sg
 
     @property
     def instance(self) -> rds.DatabaseInstance:
