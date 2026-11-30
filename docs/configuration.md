@@ -111,6 +111,26 @@ Before the first deploy, bootstrap the target account in the RecipeMate region
 cdk bootstrap aws://<account-id>/us-east-2
 ```
 
+## CodePipeline source: CodeStar Connection to GitHub (TASK-8.4)
+
+`PipelineStack` sources from GitHub via a CodeStar Connection rather than a
+webhook secret or static token. The connection itself is a one-time manual
+step CDK cannot perform — AWS requires a console (or `aws codestar-connections
+create-connection` + console) handshake to authorize the connection against
+your GitHub account/org, after which its status flips from `PENDING` to
+`AVAILABLE`.
+
+1. Console: Developer Tools → Settings → Connections → Create connection →
+   GitHub → authorize → note the connection ARN.
+2. Pass the ARN to this stack via CDK context:
+   ```
+   cdk deploy RecipeMate-<Env>-Pipeline -c codeStarConnectionArn=<arn> -c githubRepo=owner/recipemate
+   ```
+   Until a real ARN is supplied, `cdk synth`/`cdk diff` use a documented
+   placeholder so the app still synthesizes; `cdk deploy` with the placeholder
+   still in place fails clearly at the source action (connection not found)
+   rather than silently deploying something broken.
+
 ## Secrets Manager (staging / prod)
 
 In staging and prod, no secret value lives in an env file, a `.env`, or the
@@ -162,3 +182,39 @@ fields rather than a ready-made URL. `ApiStack` injects those fields as the
 connection string from them at runtime (URL-encoding the password). No manual
 step is required; RDS populates the secret. Local development keeps using
 `DATABASE_URL` directly.
+
+## Frontend build-time config via SSM (CodePipeline, TASK-8.4)
+
+The frontend's `VITE_*` build-time variables (see `frontend/.env.example`)
+used to come from GitHub Actions `vars`. They now come from AWS Systems
+Manager Parameter Store, read by the `FrontendBuild` CodeBuild project in
+`infra/stacks/pipeline_stack.py` (`aws ssm get-parameters-by-path`) and
+written into `frontend/.env.production` before `npm ci && npm run build`.
+
+`PipelineStack` reads every parameter under one path prefix (default
+`/recipemate/<env>/frontend`, overridable via the `vite_ssm_prefix`
+constructor argument) and expects these `String` parameters to already
+exist in each environment's account/region before the pipeline runs:
+
+| Parameter name (under the prefix) | Maps to | Example |
+|---|---|---|
+| `VITE_API_BASE_URL` | `ApiStack` API Gateway endpoint + `/v1` | `https://api.recipemate.me/v1` |
+| `VITE_COGNITO_USER_POOL_ID` | `AuthStack` user pool id | `us-east-2_AbCdEfGhI` |
+| `VITE_COGNITO_CLIENT_ID` | `AuthStack` app client id | `7abc123...` |
+| `VITE_COGNITO_DOMAIN` | `AuthStack` Hosted UI domain (no scheme) | `recipemate.auth.us-east-2.amazoncognito.com` |
+| `VITE_COGNITO_REGION` | Cognito region | `us-east-2` |
+| `VITE_REDIRECT_SIGN_IN` | OAuth callback URL | `https://recipemate.me/` |
+| `VITE_REDIRECT_SIGN_OUT` | OAuth sign-out URL | `https://recipemate.me/` |
+
+These are all non-secret, build-time-only config — use `StringParameter`, not
+`SecureString`/`SecureParameter`. Create them once per environment, e.g.:
+
+```
+aws ssm put-parameter --name /recipemate/staging/frontend/VITE_API_BASE_URL \
+    --type String --value "https://<api-gateway-id>.execute-api.us-east-2.amazonaws.com/v1"
+```
+
+`PipelineStack` grants its `FrontendBuild` project `ssm:GetParametersByPath` /
+`ssm:GetParameters` scoped to exactly this prefix — nothing broader. The
+pipeline's `ViteSsmPrefix` CloudFormation output echoes the resolved prefix
+and the full list of expected parameter names for the deployed environment.

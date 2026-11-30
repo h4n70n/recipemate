@@ -54,25 +54,50 @@ with no static credentials anywhere.
 
 ---
 
-## OR-3 — Backend CI/CD on CodePipeline
+## OR-3 — Backend CI/CD on CodePipeline ✅ (TASK-8.4, implemented on `feat/task-8-4-pipeline`)
+
+`infra/stacks/pipeline_stack.py` now defines the unified `PipelineStack`:
+source (CodeStar Connection on `main`) → build (backend Docker build/push +
+frontend `npm ci && typecheck && build`, in parallel) → test (`pytest`) →
+backend deploy (`alembic upgrade head`, `ecs update-service
+--force-new-deployment`, poll the ALB target group for healthy targets) →
+frontend deploy (`s3 sync` + CloudFront invalidation). The prod pipeline adds
+a manual-approval action before both deploy stages. `.github/workflows/
+deploy-frontend.yml` was retired (renamed to `frontend-pr-check.yml`, build
+check only, no AWS credentials).
+
+Manual follow-up (cannot be done from CDK alone):
+- Create the CodeStar Connection to GitHub in the console/CLI (the
+  "Pending" → "Available" handshake is a one-time manual authorization) and
+  pass its ARN as the `codeStarConnectionArn` CDK context key.
+- Populate the SSM parameters the frontend build reads
+  (`/recipemate/<env>/frontend/VITE_*`) — see `docs/configuration.md`.
+
+Superseded tasks below (kept for history):
+
+<details>
+<summary>Original OR-3 task list</summary>
 
 Only `deploy-frontend.yml` (GitHub Actions) exists. No backend pipeline builds
 the Docker image, pushes to ECR, or rolls the ECS service. `ApiStack` creates the
 ECR repo and Fargate service but nothing populates `:latest`.
 
 Tasks:
-- [ ] Define a `PipelineStack` (CDK): source → build (docker build + push to the
+- [x] Define a `PipelineStack` (CDK): source → build (docker build + push to the
       `ApiStack` ECR repo) → test (pytest) → deploy (ECS rolling update).
-- [ ] Source stage: GitHub connection (CodeStar) on `main`.
-- [ ] Build stage: CodeBuild runs `docker build`, tags with commit SHA + `latest`,
+- [x] Source stage: GitHub connection (CodeStar) on `main`.
+- [x] Build stage: CodeBuild runs `docker build`, tags with commit SHA + `latest`,
       pushes to ECR; run migrations (`alembic upgrade head`) as a deploy step.
-- [ ] Deploy stage: update the ECS service to the new image; wait for the ALB
+- [x] Deploy stage: update the ECS service to the new image; wait for the ALB
       `/health` target group to go healthy before marking success.
-- [ ] Manual-approval action before the prod stage.
-- [ ] Decide split: keep frontend on GitHub Actions, or fold it into CodePipeline.
+- [x] Manual-approval action before the prod stage.
+- [x] Decide split: fold frontend into the same CodePipeline (one pipeline for
+      both, not two systems).
 
 **Done when:** A merge to `main` builds, tests, pushes the image, migrates, and
 rolls the Fargate service with zero manual steps (prod gated by approval).
+
+</details>
 
 ---
 
