@@ -8,6 +8,7 @@ import aws_cdk as cdk
 from aws_cdk import (
     Duration,
     Stack,
+    aws_certificatemanager as acm,
     aws_ec2 as ec2,
     aws_ecr as ecr,
     aws_ecs as ecs,
@@ -16,6 +17,8 @@ from aws_cdk import (
     aws_apigatewayv2_integrations as apigwv2_integrations,
     aws_iam as iam,
     aws_logs as logs,
+    aws_route53 as route53,
+    aws_route53_targets as route53_targets,
     aws_secretsmanager as secretsmanager,
 )
 from constructs import Construct
@@ -45,10 +48,17 @@ class ApiStack(Stack):
         SQLAlchemy URL from them at runtime.
       - ``openai_secret`` – SecretsStack's OpenAI API key secret.
       - ``flask_secret``  – SecretsStack's Flask ``SECRET_KEY`` secret.
+      - ``hosted_zone``   – (TASK-8.9) the looked-up ``recipemate.me`` Route 53
+        zone from ``DomainStack``. When supplied, ApiStack issues its own
+        regional (same-region, us-east-2) ACM cert for ``api.recipemate.me``,
+        adds an API Gateway v2 custom domain + mapping, and an alias record.
 
-    All three are injected into the container with ``ecs.Secret`` so their
-    values resolve at task start and never appear in the template.
+    All three secrets are injected into the container with ``ecs.Secret`` so
+    their values resolve at task start and never appear in the template.
     """
+
+    #: API subdomain for the custom domain (TASK-8.9).
+    API_DOMAIN_NAME: str = "api.recipemate.me"
 
     def __init__(
         self,
@@ -58,6 +68,7 @@ class ApiStack(Stack):
         db_secret: secretsmanager.ISecret | None = None,
         openai_secret: secretsmanager.ISecret | None = None,
         flask_secret: secretsmanager.ISecret | None = None,
+        hosted_zone: route53.IHostedZone | None = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, id, **kwargs)
@@ -411,6 +422,53 @@ class ApiStack(Stack):
         )
 
         # ------------------------------------------------------------------ #
+        # Custom domain — api.recipemate.me (TASK-8.9)                      #
+        #                                                                    #
+        # Only wired when the hosted zone is supplied (DomainStack). Unlike  #
+        # the CloudFront/Cognito certs, this one is regional: it is issued   #
+        # in THIS stack's own region (us-east-2, matching the rest of the   #
+        # API infra) via plain DNS validation against the same zone — no    #
+        # cross-region reference needed here.                                #
+        # ------------------------------------------------------------------ #
+        if hosted_zone is not None:
+            api_certificate = acm.Certificate(
+                self,
+                "ApiCertificate",
+                domain_name=self.API_DOMAIN_NAME,
+                validation=acm.CertificateValidation.from_dns(hosted_zone),
+            )
+
+            api_domain_name = apigwv2.DomainName(
+                self,
+                "ApiCustomDomain",
+                domain_name=self.API_DOMAIN_NAME,
+                certificate=api_certificate,
+            )
+
+            apigwv2.ApiMapping(
+                self,
+                "ApiDomainMapping",
+                api=self._api,
+                domain_name=api_domain_name,
+                # No mapping key -> api.recipemate.me/<path> maps straight to
+                # the default stage ($default), matching the HttpApi's
+                # auto-created default stage.
+            )
+
+            route53.ARecord(
+                self,
+                "ApiAliasA",
+                zone=hosted_zone,
+                record_name=self.API_DOMAIN_NAME,
+                target=route53.RecordTarget.from_alias(
+                    route53_targets.ApiGatewayv2DomainProperties(
+                        regional_domain_name=api_domain_name.regional_domain_name,
+                        regional_hosted_zone_id=api_domain_name.regional_hosted_zone_id,
+                    )
+                ),
+            )
+
+        # ------------------------------------------------------------------ #
         # CloudFormation Outputs                                              #
         # ------------------------------------------------------------------ #
         cdk.CfnOutput(
@@ -440,6 +498,14 @@ class ApiStack(Stack):
             value=self._api.api_endpoint,
             description="API Gateway HTTP API endpoint URL",
         )
+
+        if hosted_zone is not None:
+            cdk.CfnOutput(
+                self,
+                "ApiCustomDomainUrl",
+                value=f"https://{self.API_DOMAIN_NAME}",
+                description="Custom domain URL for the API (TASK-8.9)",
+            )
 
     # ---------------------------------------------------------------------- #
     # Public properties                                                       #

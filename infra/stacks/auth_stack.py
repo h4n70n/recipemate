@@ -9,13 +9,24 @@ secret) so it can be used safely from mobile and SPA clients.
 Sign in with Apple is wired conditionally from CDK context so the stack can be
 synthesised without Apple credentials present (see the identity-provider section
 below).
+
+TASK-8.9 adds an optional Cognito Hosted UI custom domain on
+``auth.recipemate.me``. IMPORTANT ORDERING NOTE: Route 53 / ACM requires a
+parent A record for ``recipemate.me`` to already exist in the hosted zone
+before a Cognito custom domain can be created on ``auth.recipemate.me`` — that
+apex alias record is created by ``WebStack``, not here, so WebStack must be
+deployed (or included in the same ``cdk deploy --all``) before — or alongside
+— AuthStack for this custom domain to succeed.
 """
 from __future__ import annotations
 
 import aws_cdk as cdk
 from aws_cdk import (
     Stack,
+    aws_certificatemanager as acm,
     aws_cognito as cognito,
+    aws_route53 as route53,
+    aws_route53_targets as route53_targets,
 )
 from constructs import Construct
 
@@ -28,16 +39,37 @@ class AuthStack(Stack):
         email-based account recovery.
       - A public User Pool App Client (no secret) supporting USER_PASSWORD_AUTH
         and SRP auth flows plus the OAuth authorization-code grant with the
-        openid/email/profile scopes.
+        openid/email/profile scopes. Callback/logout URLs default to
+        ``https://recipemate.me/callback`` and ``/logout`` (TASK-8.9) and are
+        overridable via the ``callbackUrls``/``logoutUrls`` CDK context keys.
       - (Optional) a Sign in with Apple identity provider, wired only when the
         required Apple credentials are supplied via CDK context.
+      - (TASK-8.9) When ``hosted_zone`` + ``certificate`` (us-east-1) are
+        supplied, a Cognito Hosted UI custom domain on ``auth.recipemate.me``
+        plus a Route 53 alias record to the Cognito CloudFront target. See the
+        module docstring for the parent-A-record ordering requirement.
 
     Properties exposed for other stacks:
       - ``user_pool``        – the Cognito UserPool.
       - ``user_pool_client`` – the public UserPoolClient.
+      - ``user_pool_domain`` – the Hosted UI custom domain, or ``None``.
     """
 
-    def __init__(self, scope: Construct, id: str, **kwargs) -> None:
+    #: Auth subdomain for the Cognito Hosted UI custom domain (TASK-8.9).
+    AUTH_DOMAIN_NAME: str = "auth.recipemate.me"
+    #: Apex domain — the Hosted UI custom domain requires a parent A record
+    #: for this to already exist in the zone (see class docstring).
+    APEX_DOMAIN_NAME: str = "recipemate.me"
+
+    def __init__(
+        self,
+        scope: Construct,
+        id: str,
+        *,
+        hosted_zone: route53.IHostedZone | None = None,
+        certificate: acm.ICertificate | None = None,
+        **kwargs,
+    ) -> None:
         super().__init__(scope, id, **kwargs)
 
         # ------------------------------------------------------------------ #
@@ -113,11 +145,15 @@ class AuthStack(Stack):
         # Callback and logout URLs are configurable via CDK context so each
         # environment can register its own frontend origins. Defaults point at
         # a local development server.
+        # TASK-8.9: production defaults now point at the real domain
+        # (recipemate.me) instead of the local dev server. Still overridable
+        # via context for a local/staging deploy, e.g.
+        #   cdk deploy -c callbackUrls='["https://localhost:3000/callback"]'
         callback_urls = self.node.try_get_context("callbackUrls") or [
-            "https://localhost:3000/callback"
+            "https://recipemate.me/callback"
         ]
         logout_urls = self.node.try_get_context("logoutUrls") or [
-            "https://localhost:3000/logout"
+            "https://recipemate.me/logout"
         ]
 
         # Supported identity providers: always Cognito; add Apple when wired.
@@ -156,6 +192,43 @@ class AuthStack(Stack):
             self._user_pool_client.node.add_dependency(self._apple_provider)
 
         # ------------------------------------------------------------------ #
+        # Hosted UI custom domain — auth.recipemate.me (TASK-8.9)           #
+        #                                                                    #
+        # Only wired when both the zone and the us-east-1 cert are supplied  #
+        # (DomainStack). IMPORTANT: Route 53 requires a parent A record for  #
+        # recipemate.me to already exist in the zone before a Cognito       #
+        # custom domain can be created on a subdomain of it — WebStack      #
+        # creates that apex A/AAAA record, so WebStack must be deployed      #
+        # (or deploy in the same `cdk deploy --all`, which resolves the      #
+        # dependency via the shared hosted-zone construct) before this      #
+        # domain is created. This is a deploy-order note, not something      #
+        # expressible as a CDK construct dependency across stacks, since    #
+        # WebStack's alias record is a sibling resource in the zone rather   #
+        # than a referenced output.                                          #
+        # ------------------------------------------------------------------ #
+        self._user_pool_domain: cognito.UserPoolDomain | None = None
+        if hosted_zone is not None and certificate is not None:
+            self._user_pool_domain = cognito.UserPoolDomain(
+                self,
+                "HostedUiDomain",
+                user_pool=self._user_pool,
+                custom_domain=cognito.CustomDomainOptions(
+                    domain_name=self.AUTH_DOMAIN_NAME,
+                    certificate=certificate,
+                ),
+            )
+
+            route53.ARecord(
+                self,
+                "AuthAliasA",
+                zone=hosted_zone,
+                record_name=self.AUTH_DOMAIN_NAME,
+                target=route53.RecordTarget.from_alias(
+                    route53_targets.UserPoolDomainTarget(self._user_pool_domain)
+                ),
+            )
+
+        # ------------------------------------------------------------------ #
         # Outputs                                                             #
         # ------------------------------------------------------------------ #
         cdk.CfnOutput(
@@ -172,6 +245,14 @@ class AuthStack(Stack):
             description="Cognito User Pool App Client ID",
         )
 
+        if self._user_pool_domain is not None:
+            cdk.CfnOutput(
+                self,
+                "HostedUiDomainUrl",
+                value=f"https://{self.AUTH_DOMAIN_NAME}",
+                description="Cognito Hosted UI custom domain URL (TASK-8.9)",
+            )
+
     # ---------------------------------------------------------------------- #
     # Public properties                                                       #
     # ---------------------------------------------------------------------- #
@@ -185,3 +266,10 @@ class AuthStack(Stack):
     def user_pool_client(self) -> cognito.UserPoolClient:
         """The public User Pool App Client (no client secret)."""
         return self._user_pool_client
+
+    @property
+    def user_pool_domain(self) -> cognito.UserPoolDomain | None:
+        """The Hosted UI custom domain (``auth.recipemate.me``), or ``None``
+        when no hosted zone/certificate were supplied (TASK-8.9).
+        """
+        return self._user_pool_domain

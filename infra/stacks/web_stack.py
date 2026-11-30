@@ -17,9 +17,12 @@ from __future__ import annotations
 import aws_cdk as cdk
 from aws_cdk import (
     Stack,
+    aws_certificatemanager as acm,
     aws_cloudfront as cloudfront,
     aws_cloudfront_origins as origins,
     aws_iam as iam,
+    aws_route53 as route53,
+    aws_route53_targets as route53_targets,
     aws_s3 as s3,
 )
 from constructs import Construct
@@ -45,6 +48,12 @@ class WebStack(Stack):
         PipelineOidcStack (never creating a second one) and is scoped to just
         the S3 ``sync --delete`` actions on the web bucket plus CloudFront
         invalidation on the distribution.
+      - (TASK-8.9) When “hosted_zone” + “certificate” are supplied, the
+        distribution is given recipemate.me + www.recipemate.me as
+        alternate domain names with that (us-east-1) ACM cert, and Route 53
+        A/AAAA alias records point both names at the distribution. Omitted,
+        the distribution still serves at its default *.cloudfront.net
+        domain (synth without the domain stack wired in).
 
     Properties exposed for other stacks / CI:
       - ``bucket``          – the S3 Bucket for SPA artifacts (CI syncs into it).
@@ -65,8 +74,19 @@ class WebStack(Stack):
     #: Documented placeholder used when ``githubRepo`` context is not supplied,
     #: so synth never crashes when the optional context is absent.
     DEFAULT_GITHUB_REPO: str = "your-org/recipemate"
+    #: Apex domain for the web client (TASK-8.9). Kept in sync with
+    #: DomainStack.DOMAIN_NAME.
+    DOMAIN_NAME: str = "recipemate.me"
 
-    def __init__(self, scope: Construct, id: str, **kwargs) -> None:
+    def __init__(
+        self,
+        scope: Construct,
+        id: str,
+        *,
+        hosted_zone: route53.IHostedZone | None = None,
+        certificate: acm.ICertificate | None = None,
+        **kwargs,
+    ) -> None:
         super().__init__(scope, id, **kwargs)
 
         # ------------------------------------------------------------------ #
@@ -113,11 +133,25 @@ class WebStack(Stack):
         # matches StorageStack.)
         origin = origins.S3Origin(self._bucket)
 
+        # ------------------------------------------------------------------ #
+        # Custom domain (TASK-8.9) — only when both the zone and the        #
+        # us-east-1 cert are supplied (DomainStack). ``domain_names`` takes  #
+        # a plain list of strings; CloudFront validates ownership via the    #
+        # attached certificate, not via these names alone.                   #
+        # ------------------------------------------------------------------ #
+        domain_names = (
+            [self.DOMAIN_NAME, f"www.{self.DOMAIN_NAME}"]
+            if (hosted_zone is not None and certificate is not None)
+            else None
+        )
+
         self._distribution = cloudfront.Distribution(
             self,
             "WebDistribution",
             # Serve index.html when the viewer requests the distribution root.
             default_root_object="index.html",
+            domain_names=domain_names,
+            certificate=certificate,
             default_behavior=cloudfront.BehaviorOptions(
                 origin=origin,
                 # Force HTTPS for all viewers.
@@ -150,6 +184,44 @@ class WebStack(Stack):
             minimum_protocol_version=cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021,
             comment=f"{self.stack_name} — web client SPA",
         )
+
+        # ------------------------------------------------------------------ #
+        # Route 53 alias records — recipemate.me + www -> CloudFront        #
+        # (TASK-8.9). Both A (IPv4) and AAAA (IPv6) aliases are created, as  #
+        # CloudFront serves both. Only created when the zone is supplied.    #
+        # ------------------------------------------------------------------ #
+        if hosted_zone is not None and certificate is not None:
+            cf_target = route53.RecordTarget.from_alias(
+                route53_targets.CloudFrontTarget(self._distribution)
+            )
+            route53.ARecord(
+                self,
+                "ApexAliasA",
+                zone=hosted_zone,
+                record_name=self.DOMAIN_NAME,
+                target=cf_target,
+            )
+            route53.AaaaRecord(
+                self,
+                "ApexAliasAAAA",
+                zone=hosted_zone,
+                record_name=self.DOMAIN_NAME,
+                target=cf_target,
+            )
+            route53.ARecord(
+                self,
+                "WwwAliasA",
+                zone=hosted_zone,
+                record_name=f"www.{self.DOMAIN_NAME}",
+                target=cf_target,
+            )
+            route53.AaaaRecord(
+                self,
+                "WwwAliasAAAA",
+                zone=hosted_zone,
+                record_name=f"www.{self.DOMAIN_NAME}",
+                target=cf_target,
+            )
 
         # ------------------------------------------------------------------ #
         # Frontend GitHub-OIDC deploy role                                    #
