@@ -367,7 +367,7 @@ class ApiStack(Stack):
             open=False,  # Security group already permits port 80.
         )
 
-        http_listener.add_targets(
+        self._target_group = http_listener.add_targets(
             "FlaskServiceTarget",
             port=5000,
             protocol=elbv2.ApplicationProtocol.HTTP,
@@ -464,3 +464,13 @@ class ApiStack(Stack):
     def api(self) -> apigwv2.HttpApi:
         """The API Gateway HTTP API fronting the Fargate service."""
         return self._api
+
+    @property
+    def alb(self) -> elbv2.ApplicationLoadBalancer:
+        """The internet-facing Application Load Balancer fronting the ECS service."""
+        return self._alb
+
+    @property
+    def target_group(self) -> elbv2.ApplicationTargetGroup:
+        """The ALB target group for the Flask service (unhealthy-host metrics live here, not on the ALB itself)."""
+        return self._target_group

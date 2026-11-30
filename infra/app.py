@@ -22,6 +22,7 @@ from stacks.api_stack import ApiStack
 from stacks.auth_stack import AuthStack
 from stacks.cache_stack import CacheStack
 from stacks.database_stack import DatabaseStack
+from stacks.monitoring_stack import MonitoringStack
 from stacks.pipeline_oidc_stack import PipelineOidcStack
 from stacks.queue_stack import QueueStack
 from stacks.secrets_stack import SecretsStack
@@ -95,6 +96,26 @@ web_stack = WebStack(app, f"{prefix}-Web", env=cdk_env)
 # createOidcProvider); the role ARN is emitted for the GitHub secret.
 pipeline_oidc_stack = PipelineOidcStack(
     app, f"{prefix}-PipelineOidc", env=cdk_env
+)
+# Cross-tier CloudWatch alarms + alerting SNS topic + summary dashboard
+# (TASK-8.7). Reads constructs already created by ApiStack/DatabaseStack/
+# QueueStack/CacheStack; creates no application resources of its own beyond
+# the alerting topic, alarms, and dashboard.
+monitoring_stack = MonitoringStack(
+    app,
+    f"{prefix}-Monitoring",
+    env=cdk_env,
+    ecs_cluster=api_stack.cluster,
+    ecs_service=api_stack.service,
+    alb=api_stack.alb,
+    target_group=api_stack.target_group,
+    http_api=api_stack.api,
+    db_instance=database_stack.instance,
+    extraction_queue=queue_stack.queue,
+    extraction_dlq=queue_stack.dlq,
+    extraction_lambda=queue_stack.extraction_lambda,
+    redis_cluster=cache_stack.redis,
+    db_multi_az=config.db_multi_az,
 )
 
 app.synth()
