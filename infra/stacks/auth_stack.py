@@ -138,12 +138,29 @@ class AuthStack(Stack):
         # ``https://<domain>/logout``. ``domainName`` is published by app.py; a
         # documented fallback keeps synth working if the key is absent.
         domain_name = self.node.try_get_context("domainName") or "recipemate.me"
-        callback_urls = self.node.try_get_context("callbackUrls") or [
+        _web_callback_urls = self.node.try_get_context("callbackUrls") or [
             f"https://{domain_name}/callback"
         ]
-        logout_urls = self.node.try_get_context("logoutUrls") or [
+        _web_logout_urls = self.node.try_get_context("logoutUrls") or [
             f"https://{domain_name}/logout"
         ]
+
+        # iOS enablement (TASK-8.10): always add the native redirect scheme
+        # alongside whatever web URL(s) this environment configures, so a
+        # future deploy with explicit context still accommodates the native
+        # app without the caller having to remember to append it.
+        # De-duplicated (dict.fromkeys preserves order) in case a caller
+        # already included it explicitly.
+        IOS_REDIRECT_SCHEME = "recipemate"
+        _default_ios_callback = f"{IOS_REDIRECT_SCHEME}://callback"
+        _default_ios_logout = f"{IOS_REDIRECT_SCHEME}://logout"
+
+        callback_urls = list(
+            dict.fromkeys([*_web_callback_urls, _default_ios_callback])
+        )
+        logout_urls = list(
+            dict.fromkeys([*_web_logout_urls, _default_ios_logout])
+        )
 
         # Supported identity providers: always Cognito; add Apple when wired.
         supported_providers = [

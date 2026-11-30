@@ -207,3 +207,50 @@ Falls back to heuristic search if LLM call fails.
 No auth required. Liveness check.
 
 Response: `{"status": "ok"}` (200).
+
+## Devices
+
+Device registration backs APNs push notifications for the future iOS app
+(TASK-5.1 / TASK-8.10): once a token is registered here, the extraction
+Lambda's existing completion notification can be routed to that device via
+SNS. There is one registration per `(user, platform)` — `"ios"` is the only
+supported `platform` today.
+
+### POST /devices
+
+Auth required. Register (or refresh) the caller's device token for a
+platform.
+
+Request body:
+
+- `apns_token` (string, required, 1-512 chars)
+- `platform` (string, optional, default `"ios"` — currently the only
+  accepted value)
+
+Response: device object `{"id", "platform", "apns_token", "created_at",
+"updated_at"}`.
+
+- `201` when this is a new registration for the caller+platform.
+- `200` when the caller already had a token on file for that platform — the
+  stored `apns_token` is **updated in place** (this is how token
+  refresh/rotation is implemented; there is no separate refresh endpoint).
+- `400` on a missing/empty/over-long `apns_token`, an unsupported
+  `platform`, or an unknown field.
+- `401` if unauthenticated.
+
+### DELETE /devices
+
+Auth required. Deregister the caller's device token for a platform.
+
+Request body (optional):
+
+- `platform` (string, optional, default `"ios"`)
+
+Response: empty body.
+
+- `204` whether or not a registration existed for that platform — deregister
+  is idempotent, since there is no per-device id in the URL for a client to
+  get wrong.
+- `400` on an unsupported `platform` or an unknown field.
+- `401` if unauthenticated.
+

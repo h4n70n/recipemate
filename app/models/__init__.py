@@ -15,6 +15,7 @@ from app.models.recipe import (  # noqa: F401
     RecipeTag,
 )
 from app.models.cook_log import CookLog  # noqa: F401
+from app.models.device import Device  # noqa: F401
 
 __all__ = [
     "User",
@@ -25,4 +26,5 @@ __all__ = [
     "Tag",
     "RecipeTag",
     "CookLog",
+    "Device",
 ]

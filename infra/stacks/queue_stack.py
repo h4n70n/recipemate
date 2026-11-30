@@ -20,6 +20,7 @@ from aws_cdk import (
     aws_lambda_event_sources as lambda_event_sources,
     aws_s3 as s3,
     aws_secretsmanager as secretsmanager,
+    aws_sns as sns,
     aws_sqs as sqs,
 )
 from constructs import Construct
@@ -51,12 +52,26 @@ class QueueStack(Stack):
         DLQ (batch size 10): it records the permanent failure, defensively
         marks the recipe ``failed`` in the DB, and best-effort notifies the
         user via SNS. Granted consume permission on the DLQ.
+      - An SNS topic (``notifications_topic``) that the extraction Lambda's
+        existing best-effort ``_publish_notification`` call publishes
+        completion events to (TASK-5.1 / TASK-8.10).
+      - (Conditional) an SNS **APNs platform application**
+        (``apns_platform_application``), created only when Apple push
+        credentials are supplied via CDK context — see the "APNs platform
+        application" section below. Without those credentials the stack still
+        synthesises cleanly (local/CI), matching how ``AuthStack`` makes Sign
+        in with Apple conditional on Apple context values.
 
     Properties exposed for other stacks:
       - ``queue``             – the main extraction SQS Queue.
       - ``dlq``               – the dead-letter SQS Queue.
       - ``extraction_lambda`` – the extraction Lambda Function.
       - ``dlq_lambda``        – the DLQ-consumer Lambda Function.
+      - ``notifications_topic``        – the SNS Topic extraction completion
+        is published to.
+      - ``apns_platform_application``  – the SNS APNs platform application
+        (a ``CfnResource`` for ``AWS::SNS::PlatformApplication``) when Apple
+        credentials were supplied via context, else ``None``.
     """
 
     def __init__(
@@ -145,6 +160,106 @@ class QueueStack(Stack):
         )
 
         # ------------------------------------------------------------------ #
+        # Notifications topic — extraction-complete fan-out (TASK-5.1 /      #
+        # TASK-8.10).                                                        #
+        #                                                                    #
+        # The extraction Lambda's existing ``_publish_notification`` publish #
+        # (see ``lambda/extract_handler.py``) targets this topic via the     #
+        # ``SNS_NOTIFICATIONS_TOPIC_ARN`` environment variable below. This   #
+        # topic is intentionally separate from any future alerting/ops SNS  #
+        # topic (TASK-8.7) — this one carries end-user push payloads, not    #
+        # operational alarms.                                                #
+        # ------------------------------------------------------------------ #
+        self._notifications_topic = sns.Topic(
+            self,
+            "NotificationsTopic",
+            topic_name=f"{self.stack_name}-notifications",
+            display_name="RecipeMate extraction notifications",
+        )
+
+        # ------------------------------------------------------------------ #
+        # APNs platform application (conditional).                           #
+        #                                                                    #
+        # An SNS "platform application" is the resource that turns a raw     #
+        # APNs device token (stored by ``POST /devices``, see               #
+        # ``app/routes/devices.py``) into something SNS can push through —   #
+        # each registered token becomes a *platform endpoint* under this     #
+        # application, and the notifications topic above can then subscribe #
+        # those endpoints. Creating it requires a real Apple Push            #
+        # Notification service credential (either the legacy TLS            #
+        # certificate+key pair, or a token-based ``.p8`` signing key), which #
+        # cannot be registered by this task (no production Apple developer  #
+        # account credentials are available here — see                      #
+        # ``.kiro/specs/recipemate/tasks.md`` TASK-8.10).                    #
+        #                                                                    #
+        # The credential is therefore read from CDK context as a Secrets     #
+        # Manager / SSM **ARN reference**, never as a literal value:         #
+        #                                                                    #
+        #   cdk deploy -c apnsCertificateSecretArn=<secrets-manager-arn> \   #
+        #              -c apnsPrivateKeySecretArn=<secrets-manager-arn>      #
+        #                                                                    #
+        # Without both context values the platform application is skipped   #
+        # entirely so the stack still synthesises cleanly in local/CI,       #
+        # mirroring how ``AuthStack`` makes Sign in with Apple conditional   #
+        # on its own Apple context values.                                  #
+        # ------------------------------------------------------------------ #
+        apns_certificate_secret_arn: str | None = self.node.try_get_context(
+            "apnsCertificateSecretArn"
+        )
+        apns_private_key_secret_arn: str | None = self.node.try_get_context(
+            "apnsPrivateKeySecretArn"
+        )
+        # Sandbox vs. production APNs environment — defaults to the sandbox
+        # endpoint so a non-prod deploy that does supply credentials never
+        # accidentally talks to production APNs.
+        apns_use_sandbox: bool = (
+            str(self.node.try_get_context("apnsUseSandbox") or "true").lower()
+            != "false"
+        )
+
+        self._apns_platform_application: cdk.CfnResource | None = None
+        if apns_certificate_secret_arn and apns_private_key_secret_arn:
+            apns_certificate_secret = secretsmanager.Secret.from_secret_complete_arn(
+                self, "ApnsCertificateSecret", apns_certificate_secret_arn
+            )
+            apns_private_key_secret = secretsmanager.Secret.from_secret_complete_arn(
+                self, "ApnsPrivateKeySecret", apns_private_key_secret_arn
+            )
+
+            platform = (
+                "APNS_SANDBOX" if apns_use_sandbox else "APNS"
+            )
+            # ``AWS::SNS::PlatformApplication`` has no typed L1 construct in
+            # this version of the CDK SNS module (``aws_cdk.aws_sns`` exposes
+            # only Topic/Subscription Cfn* classes) — SNS mobile-push
+            # resources are reached via the generic ``CfnResource`` escape
+            # hatch instead, specifying the CloudFormation type and
+            # properties directly.
+            #
+            # The certificate/key are taken as literal properties, not a
+            # Secrets Manager reference — SNS has no native "fetch credential
+            # from Secrets Manager" integration for this resource type. Using
+            # CloudFormation dynamic references
+            # (``{{resolve:secretsmanager:...}}``) keeps the real PEM/.p8
+            # content out of the synthesised template body and CDK context,
+            # resolving it only when CloudFormation creates/updates the
+            # resource, which is as close as this resource type gets to the
+            # "never hardcode credentials" rule the rest of the stack follows.
+            self._apns_platform_application = cdk.CfnResource(
+                self,
+                "ApnsPlatformApplication",
+                type="AWS::SNS::PlatformApplication",
+                properties={
+                    "Name": f"{self.stack_name}-apns",
+                    "Platform": platform,
+                    "Attributes": {
+                        "PlatformCredential": apns_private_key_secret.secret_value.unsafe_unwrap(),
+                        "PlatformPrincipal": apns_certificate_secret.secret_value.unsafe_unwrap(),
+                    },
+                },
+            )
+
+        # ------------------------------------------------------------------ #
         # Extraction Lambda function.                                        #
         # ------------------------------------------------------------------ #
         self._extraction_lambda = aws_lambda.Function(
@@ -165,6 +280,9 @@ class QueueStack(Stack):
                 "OPENAI_SECRET_JSON_KEY": "OPENAI_API_KEY",
                 "S3_BUCKET": s3_bucket_name,
                 "DATABASE_URL": database_url,
+                # Completion notifications fan out through this topic; see
+                # ``_publish_notification`` in ``lambda/extract_handler.py``.
+                "SNS_NOTIFICATIONS_TOPIC_ARN": self._notifications_topic.topic_arn,
             },
             description="Consumes SQS extraction jobs and calls GPT-4o vision",
         )
@@ -181,6 +299,9 @@ class QueueStack(Stack):
 
         # Fetch the OpenAI API key from Secrets Manager.
         openai_secret.grant_read(self._extraction_lambda)
+
+        # Publish extraction-complete notifications to the notifications topic.
+        self._notifications_topic.grant_publish(self._extraction_lambda)
 
         # Belt-and-braces: allow reading any Secrets Manager secret the
         # function may need (scoped to GetSecretValue).
@@ -209,14 +330,12 @@ class QueueStack(Stack):
         # ``failed`` in the DB, logs the dead-letter prominently (so an alarm #
         # can fire on it), and best-effort notifies the user via SNS. It is   #
         # deliberately light — no S3, no OpenAI — so it only receives         #
-        # DATABASE_URL and the optional SNS topic ARN.                        #
+        # DATABASE_URL and the SNS topic ARN.                                 #
         # ------------------------------------------------------------------ #
-        dlq_environment: dict[str, str] = {"DATABASE_URL": database_url}
-        sns_topic_arn: str | None = self.node.try_get_context(
-            "snsNotificationsTopicArn"
-        )
-        if sns_topic_arn:
-            dlq_environment["SNS_NOTIFICATIONS_TOPIC_ARN"] = sns_topic_arn
+        dlq_environment: dict[str, str] = {
+            "DATABASE_URL": database_url,
+            "SNS_NOTIFICATIONS_TOPIC_ARN": self._notifications_topic.topic_arn,
+        }
 
         self._dlq_lambda = aws_lambda.Function(
             self,
@@ -238,6 +357,9 @@ class QueueStack(Stack):
 
         # Consume messages from the dead-letter queue.
         self._dlq.grant_consume_messages(self._dlq_lambda)
+
+        # Best-effort failure notification to the notifications topic.
+        self._notifications_topic.grant_publish(self._dlq_lambda)
 
         # Deliver dead-lettered messages to the consumer. A small batch keeps
         # one slow DB write from stalling the rest; failures are handled per
@@ -283,6 +405,22 @@ class QueueStack(Stack):
             value=self._dlq_lambda.function_arn,
             description="ARN of the extraction DLQ-consumer Lambda function",
         )
+        cdk.CfnOutput(
+            self,
+            "NotificationsTopicArn",
+            value=self._notifications_topic.topic_arn,
+            description="ARN of the SNS topic extraction completion is published to",
+        )
+        if self._apns_platform_application is not None:
+            cdk.CfnOutput(
+                self,
+                "ApnsPlatformApplicationArn",
+                value=self._apns_platform_application.ref,
+                description=(
+                    "ARN of the SNS APNs platform application "
+                    "(device tokens become endpoints under this)"
+                ),
+            )
 
     # ---------------------------------------------------------------------- #
     # Public properties                                                       #
@@ -307,6 +445,17 @@ class QueueStack(Stack):
     def dlq_lambda(self) -> aws_lambda.Function:
         """The Lambda function that consumes the dead-letter queue."""
         return self._dlq_lambda
+
+    @property
+    def notifications_topic(self) -> sns.Topic:
+        """The SNS topic extraction-complete events are published to."""
+        return self._notifications_topic
+
+    @property
+    def apns_platform_application(self) -> cdk.CfnResource | None:
+        """The SNS APNs platform application, or ``None`` if Apple push
+        credentials were not supplied via CDK context."""
+        return self._apns_platform_application
 
     @property
     def openai_secret(self):

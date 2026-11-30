@@ -44,6 +44,12 @@ class User(db.Model):
         lazy="dynamic",
         foreign_keys="CookLog.user_id",
     )
+    devices = db.relationship(
+        "Device",
+        backref="user",
+        lazy="dynamic",
+        foreign_keys="Device.user_id",
+    )
 
     def __repr__(self) -> str:
         return f"<User id={self.id} email={self.email!r}>"
