@@ -150,6 +150,9 @@ class ApiStack(Stack):
             self,
             "ApiRepository",
             repository_name=f"{self.stack_name.lower()}-flask-api",
+            # OWASP A08/A06 (TASK-8.8): scan every pushed image for known CVEs
+            # in OS packages before it is ever rolled to the Fargate service.
+            image_scan_on_push=True,
             # Keep the last 10 images; remove untagged images after 1 day.
             lifecycle_rules=[
                 ecr.LifecycleRule(

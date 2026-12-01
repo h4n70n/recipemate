@@ -671,3 +671,94 @@ def test_injection_attempt_in_model_response_is_not_acted_on(harness, monkeypatc
     )
     for leaked in ("evil.example", "os.system", "reveal your prompt"):
         assert leaked not in all_values
+
+
+# ---------------------------------------------------------------------------
+# Image size bound (OWASP A04, TASK-8.8) — ``_download_image``
+# ---------------------------------------------------------------------------
+
+
+class _FakeS3ClientWithLength:
+    """Minimal S3 ``get_object`` stub that reports a given ``ContentLength``."""
+
+    def __init__(self, body: bytes, content_length: int | None = None):
+        self._body = body
+        self._content_length = (
+            content_length if content_length is not None else len(body)
+        )
+
+    def get_object(self, Bucket, Key):  # noqa: N803 - mirrors boto3 kwarg casing
+        return {
+            "ContentLength": self._content_length,
+            "Body": io.BytesIO(self._body),
+        }
+
+
+def test_download_image_accepts_object_within_limit(monkeypatch):
+    """A body at/under MAX_EXTRACTION_IMAGE_BYTES downloads normally."""
+    body = b"x" * 1024
+    monkeypatch.setattr(
+        extract_handler,
+        "_get_s3_client",
+        lambda: _FakeS3ClientWithLength(body),
+    )
+
+    result = extract_handler._download_image("bucket", "uploads/small.jpg")
+
+    assert result == body
+
+
+def test_download_image_rejects_oversized_content_length(monkeypatch):
+    """A ContentLength over the cap raises BadInputError without reading the body."""
+    oversized = extract_handler.MAX_EXTRACTION_IMAGE_BYTES + 1
+    monkeypatch.setattr(
+        extract_handler,
+        "_get_s3_client",
+        lambda: _FakeS3ClientWithLength(b"irrelevant", content_length=oversized),
+    )
+
+    with pytest.raises(extract_handler.BadInputError):
+        extract_handler._download_image("bucket", "uploads/huge.jpg")
+
+
+def test_download_image_rejects_oversized_body_when_length_header_absent(
+    monkeypatch,
+):
+    """A missing/understated ContentLength still trips on the actual body size."""
+    oversized_body = b"x" * (extract_handler.MAX_EXTRACTION_IMAGE_BYTES + 1)
+    monkeypatch.setattr(
+        extract_handler,
+        "_get_s3_client",
+        lambda: _FakeS3ClientWithLength(oversized_body, content_length=None),
+    )
+
+    with pytest.raises(extract_handler.BadInputError):
+        extract_handler._download_image("bucket", "uploads/huge.jpg")
+
+
+def test_oversized_image_marks_recipe_failed_without_retry(harness, monkeypatch):
+    """An oversized image is treated as bad input: marked failed, not re-raised."""
+    oversized = extract_handler.MAX_EXTRACTION_IMAGE_BYTES + 1
+
+    def _oversized_download(bucket, key):
+        raise extract_handler.BadInputError(f"too big: {oversized} bytes")
+
+    monkeypatch.setattr(extract_handler, "_download_image", _oversized_download)
+
+    def _must_not_call(image_bytes):
+        raise AssertionError("GPT-4o must not be called for an oversized image")
+
+    monkeypatch.setattr(extract_handler, "_call_gpt4o", _must_not_call)
+
+    user_id = str(uuid.uuid4())
+    recipe_id = str(uuid.uuid4())
+    harness.seed_user(user_id)
+    harness.seed_pending_recipe(recipe_id, user_id, "uploads/huge.jpg")
+
+    result = extract_handler.handler(
+        _sqs_event(recipe_id, "uploads/huge.jpg", user_id), context=None
+    )
+
+    assert result == {"statusCode": 200, "processed": 1}
+    row = harness.recipe_row(recipe_id)
+    assert row["extraction_status"] == "failed"

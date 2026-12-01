@@ -58,12 +58,20 @@ class AuthStack(Stack):
       - ``user_pool_domain`` – the Cognito UserPoolDomain (hosted UI).
     """
 
-    def __init__(self, scope: Construct, id: str, **kwargs) -> None:
+    def __init__(
+        self, scope: Construct, id: str, *, env_name: str = "staging", **kwargs
+    ) -> None:
         super().__init__(scope, id, **kwargs)
 
         # ------------------------------------------------------------------ #
         # User Pool                                                           #
         # ------------------------------------------------------------------ #
+        # MFA policy (OWASP A07, TASK-8.8): prod requires a second factor
+        # (TOTP authenticator app — no SMS cost/SS7 risk) on every sign-in;
+        # staging keeps MFA optional so test accounts and CI sign-in flows are
+        # not blocked on enrolling a device. Both are stricter than the
+        # previous default of "no MFA policy at all".
+        is_prod = env_name == "prod"
         self._user_pool = cognito.UserPool(
             self,
             "UserPool",
@@ -85,6 +93,10 @@ class AuthStack(Stack):
                 require_uppercase=True,
                 require_digits=True,
                 require_symbols=False,
+            ),
+            mfa=cognito.Mfa.REQUIRED if is_prod else cognito.Mfa.OPTIONAL,
+            mfa_second_factor=cognito.MfaSecondFactor(
+                sms=False, otp=True
             ),
             # Users recover their account via a code sent to their email.
             account_recovery=cognito.AccountRecovery.EMAIL_ONLY,

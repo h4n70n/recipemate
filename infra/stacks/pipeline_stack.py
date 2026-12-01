@@ -371,6 +371,12 @@ class PipelineStack(Stack):
                         "build": {
                             "commands": [
                                 "npm run typecheck",
+                                # OWASP A08/A06 (TASK-8.8): fail the build on a
+                                # high/critical known-vulnerable npm
+                                # dependency, same gate as pip-audit on the
+                                # backend. `--omit=dev` keeps this scoped to
+                                # what actually ships in the built bundle.
+                                "npm audit --audit-level=high --omit=dev",
                                 # VITE_* are already present in the environment
                                 # via PARAMETER_STORE resolution above; Vite
                                 # reads them at build time.
@@ -418,13 +424,24 @@ class PipelineStack(Stack):
                             "commands": [
                                 "pip install -r requirements.txt",
                                 "pip install -r requirements-dev.txt",
+                                # OWASP A08/A06 (TASK-8.8): scan pinned
+                                # dependencies for known CVEs. pip-audit is
+                                # installed separately (not pinned in
+                                # requirements*.txt) so a scanner update never
+                                # changes the app's own dependency set.
+                                "pip install pip-audit",
                             ],
                         },
                         "build": {
                             # A non-zero pytest exit propagates as a FAILED
                             # build, which fails the Test stage and halts the
-                            # pipeline before any deploy.
-                            "commands": ["pytest"],
+                            # pipeline before any deploy. pip-audit runs first
+                            # so a vulnerable dependency fails the stage the
+                            # same way a red test does.
+                            "commands": [
+                                "pip-audit -r requirements.txt -r requirements-dev.txt",
+                                "pytest",
+                            ],
                         },
                     },
                 }

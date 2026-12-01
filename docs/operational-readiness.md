@@ -393,40 +393,130 @@ operator subscription confirmation and the synthetic-failure paging test
 
 ## OR-7 — OWASP Top 10 audit
 
-Findings from the current code to address before launch:
+**Status (TASK-8.8, closed):** all 10 items reviewed against the current
+merged code (not the checkbox state) on 2026-11-30. 8 closed by code in this
+task or a prior task; 2 are accepted-risk exceptions requiring a live AWS
+account to close fully. Full detail, evidence, and exception rationale in
+`docs/security-audit.md`.
 
-- [ ] **A05 Misconfiguration — `SECRET_KEY`.** `app/config.py` defaults to
-      `"change-me-in-production"`. Load from Secrets Manager in staging/prod;
-      fail startup if unset outside local.
-- [ ] **A01 Broken access control — IAM scope.** `ApiStack` task role grants
-      `secretsmanager:GetSecretValue` on `*` and attaches `AmazonSSMReadOnlyAccess`.
-      Scope to the specific secret ARNs this service needs.
-- [ ] **A05 — CORS.** The Flask app registers no CORS layer (no `flask_cors`,
-      no `Access-Control` handling). Add an explicit allow-list of the web origin
-      (`https://recipemate.me`) rather than a wildcard; keep it tight for the iOS
-      native client (which does not need CORS).
-- [ ] **A03 Injection.** Confirm all queries use SQLAlchemy parameterization
-      (no string-built SQL); validate/escape the LLM-search index values.
-- [ ] **A04 Insecure design — LLM.** Bound prompt size and output parsing for
-      `extract` and `search/llm`; treat model output as untrusted (already has a
-      heuristic fallback — confirm it can't be bypassed to inject).
-- [ ] **A02 Crypto / data in transit.** Enforce HTTPS end to end: CloudFront
-      already redirects to HTTPS and TLS1.2_2021; ensure API custom domain (OR-9)
-      is HTTPS-only and `X-Forwarded-Proto` is honored by Flask.
-- [ ] **A07 Auth.** Confirm JWT validation checks issuer, audience (client id),
-      and expiry (`app/auth/`); verify 401/403 behavior; set Cognito password/MFA
-      policy for prod (MFA optional-but-available at minimum).
-- [ ] **A09 Logging/monitoring.** Ensure no secrets/PII in logs; structured
-      request logging with request IDs; alarms from OR-6 cover auth failures.
-- [ ] **A08 Integrity.** Pin dependencies (already pinned in `requirements.txt`);
-      enable image scanning on the ECR repo.
-- [ ] **A06 Vulnerable components.** Add dependency scanning (pip-audit / npm
-      audit) to the pipeline; enable ECR scan-on-push.
-- [ ] **A10 SSRF.** The extractor downloads from S3 and calls OpenAI; confirm it
-      never fetches arbitrary user-supplied URLs server-side.
+- [x] **A05 — `SECRET_KEY`.** Closed by TASK-8.3 (confirmed, not re-done):
+      `app/config.py` fails closed (`RuntimeError`) in staging/prod if
+      `SECRET_KEY` is unset or still `"change-me-in-production"`.
+      Evidence: `app/config.py:_SecretKeyEnforcedConfig._require_real_secret_key`;
+      `tests/test_config.py::test_deployed_rejects_default_secret_key`.
+- [x] **A01 — IAM scope.** Closed by TASK-8.3 (confirmed, not re-done): the ECS
+      task role's `secretsmanager:GetSecretValue` is scoped to the three
+      specific secret ARNs (DB/OpenAI/Flask), `AmazonSSMReadOnlyAccess` was
+      never attached. Evidence: `infra/stacks/api_stack.py:206-241`
+      (`secret.grant_read` / explicit `PolicyStatement` with the three ARNs,
+      no `"*"` resource and no SSM managed policy).
+- [x] **A05 — CORS.** CLOSED (new, this task). The Flask app had no CORS layer.
+      Added `Flask-Cors` with an explicit origin allow-list (no wildcard):
+      `https://recipemate.me`, `https://www.recipemate.me`,
+      `https://api.recipemate.me`, plus `localhost`/`127.0.0.1` dev origins,
+      configurable via `CORS_ALLOWED_ORIGINS`. `supports_credentials=False`
+      (auth is a bearer token, not a cookie). Evidence:
+      `app/config.py:Config.CORS_ALLOWED_ORIGINS`; `app/__init__.py` (`CORS(...)`
+      call in `create_app`); `tests/test_security_middleware.py`.
+- [x] **A03 — Injection.** CONFIRMED (re-verified, no code change needed).
+      Grepped `app/` and `lambda/` for raw SQL string formatting, f-string SQL,
+      and `.execute()`/`text()` with interpolated values: none found. All ORM
+      queries go through SQLAlchemy's query builder (`Recipe.query.filter(...)`
+      etc.); the one hand-written-SQL module, `lambda/extract_handler.py`, uses
+      `sqlalchemy.text()` exclusively with bound `:param` placeholders (see its
+      own docstring section "Database access — SQLAlchemy Core, no Flask"). The
+      LLM-search index (`app/services/llm_search.py:_index_from_recipes`) only
+      ever reads ORM-mapped columns into a dict for the prompt — not used in
+      any query — so there is no injection surface there either.
+- [x] **A04 — LLM input bounding.** `POST /search/llm` was already bounded
+      (`MAX_QUERY_LENGTH = 1000`, `app/schemas/search.py`). CLOSED the
+      remaining gap (new, this task): the extraction Lambda had no cap on the
+      downloaded image size before building the base64 vision payload. Added
+      `MAX_EXTRACTION_IMAGE_BYTES` (10 MiB) in `lambda/extract_handler.py`,
+      enforced in `_download_image` against both the S3 `ContentLength` header
+      and the actual body size (so a missing/understated header can't bypass
+      it); an oversized image is treated as bad input (marked `'failed'`, not
+      retried — a bigger image will not shrink on redelivery). Evidence:
+      `lambda/extract_handler.py:MAX_EXTRACTION_IMAGE_BYTES`,
+      `_download_image`; `tests/lambda/test_extract_handler.py::test_download_image_rejects_oversized_content_length`,
+      `::test_download_image_rejects_oversized_body_when_length_header_absent`,
+      `::test_oversized_image_marks_recipe_failed_without_retry`.
+- [x] **A02 — HTTPS / `X-Forwarded-Proto`.** CLOSED (new, this task). The app
+      sits behind an ALB/CloudFront that terminates TLS, but Flask had no
+      `ProxyFix`, so `request.is_secure`/`url_for` saw the private http hop.
+      Added `werkzeug.middleware.proxy_fix.ProxyFix` with `x_for=1, x_proto=1,
+      x_host=1, x_port=1` (trusts exactly one upstream proxy hop — the ALB).
+      CloudFront's own HTTPS redirect + `TLS1.2_2021` policy (OR-9) remain the
+      edge enforcement; this closes the gap for anything inside Flask that
+      reasons about scheme. Evidence: `app/__init__.py` (`ProxyFix(...)` in
+      `create_app`); `tests/test_security_middleware.py::test_proxy_fix_honors_forwarded_proto`.
+- [x] **A07 — JWT validation + MFA.** JWT checks CONFIRMED (re-verified, no
+      code change needed): `app/auth/jwt.py:validate_token` verifies RS256
+      signature against the live JWKS, `issuer` (built from the configured
+      region + pool id), expiry (`ExpiredSignatureError`), and the client id —
+      via `audience` for ID tokens (`aud`) and an explicit `client_id` claim
+      check for access tokens, which carry no `aud`. MFA policy CLOSED (new,
+      this task): `AuthStack`'s Cognito `UserPool` had no `mfa` setting at all
+      (Cognito's own default is `OFF`). Added `mfa=Mfa.REQUIRED` with a TOTP
+      second factor in prod (`env_name="prod"`), `Mfa.OPTIONAL` in staging so
+      test accounts and CI sign-in are not forced to enroll a device; SMS MFA
+      left off (avoids SS7-class risk and per-SMS cost). Evidence:
+      `infra/stacks/auth_stack.py:AuthStack.__init__` (`mfa=...`,
+      `mfa_second_factor=...`); `infra/app.py` (`AuthStack(..., env_name=config.name)`).
+- [x] **A09 — Logging.** CLOSED (new, this task). No secrets/PII are logged
+      anywhere in `app/`/`lambda/` (confirmed by grep: log calls reference ids,
+      counts, and status strings, never tokens, passwords, or request bodies).
+      There was no structured per-request correlation id. Added a
+      `before_request`/`after_request` pair in `app/__init__.py` that assigns a
+      random `request_id` (uuid4, carries no PII) into `flask.g`, logs
+      request-start and request-complete lines carrying only method/path/status,
+      and echoes the id back as an `X-Request-Id` response header; a logging
+      `Filter` injects the active request's id into every log record's format
+      string. Evidence: `app/__init__.py` (`_RequestIdLogFilter`,
+      `_assign_request_id`, `_log_request_completion`);
+      `tests/test_security_middleware.py::test_response_carries_request_id_header`.
+- [x] **A08/A06 — Image scanning + dependency scanning.** CLOSED (new, this
+      task). `ecr.Repository` had no `image_scan_on_push`; added
+      `image_scan_on_push=True` in `infra/stacks/api_stack.py`, so every pushed
+      image is scanned for known OS-package CVEs before it can be rolled to
+      Fargate. Dependency scanning was entirely absent from the pipeline; added
+      `pip-audit` as a gating step (before `pytest`) in the backend Test
+      CodeBuild project (`infra/stacks/pipeline_stack.py`), and `npm audit
+      --audit-level=high --omit=dev` as a gating step in both the frontend
+      CodeBuild build stage and the GitHub Actions PR build-check
+      (`.github/workflows/deploy-frontend.yml`) — a found high/critical CVE now
+      fails the stage the same way a red test does. Evidence:
+      `infra/stacks/api_stack.py` (`image_scan_on_push=True`);
+      `infra/stacks/pipeline_stack.py` (`"pip-audit -r requirements.txt ..."`,
+      `"npm audit --audit-level=high --omit=dev"`);
+      `.github/workflows/deploy-frontend.yml` ("Dependency audit" step).
+- [x] **A10 — SSRF.** CONFIRMED (re-verified, no code change needed; overlaps
+      TASK-8.11). Re-ran the URL-fetch audit from
+      `.agents/tasks/verification-task-8-11.md`: the only server-side HTTP
+      fetch anywhere in `app/` or `lambda/` is `app/auth/jwt.py`'s JWKS fetch
+      against a fixed, server-configured Cognito URL (never user- or
+      model-supplied). Neither `extract_handler.py` nor `llm_search.py` makes
+      any outbound request fed by image or model content; TASK-8.11's guardrail
+      tests (`tests/lambda/test_extract_handler.py::test_injection_attempt_in_model_response_is_not_acted_on`,
+      `tests/search/test_llm_search.py::test_injection_via_query_and_recipe_content_is_not_acted_on`)
+      lock in a `requests`-stub that raises if `.get()` is ever called, proving
+      no fetch occurs even when the model output tries to smuggle a URL.
 
-**Done when:** Each item is closed or has a written, accepted risk exception; a
-checklist review is recorded.
+**Accepted-risk exceptions** (cannot be closed from this credential-free
+workspace; see `docs/security-audit.md` for the full write-up):
+- CORS, MFA, ECR scan-on-push, and the pip-audit/npm-audit pipeline gates are
+  code/CDK changes validated by `cdk synth` + the test suite here, but take
+  effect only once deployed to a real AWS account (`cdk deploy`) — none of
+  this workspace's changes can be verified end-to-end (e.g. an actual
+  CORS-preflight against the live API, a real ECR scan finding, a live MFA
+  enrollment flow) without that account.
+- A09's structured logging is in place and unit-tested, but confirming log
+  lines land correctly in CloudWatch Logs (and that the `X-Request-Id` header
+  survives through the ALB/CloudFront hops end to end) also needs a live
+  deploy.
+
+**Done when:** Each item is closed or has a written, accepted risk exception;
+a checklist review is recorded. **Met** — see `docs/security-audit.md`.
 
 ---
 
