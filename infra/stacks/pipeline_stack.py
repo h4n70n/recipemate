@@ -23,7 +23,21 @@ Stage flow (per environment, one pipeline each):
                     (never hardcoded); emits ``frontend/dist`` as an artifact.
     Test     -> a CodeBuild project running the pytest suite. A non-zero pytest
                 exit fails the stage (CodeBuild propagates it), which blocks all
-                downstream deploy stages so red tests never ship.
+                downstream deploy stages so red tests never ship. This Test
+                stage currently runs the *whole* suite, including
+                ``tests/e2e/test_critical_path.py`` (TASK-8.5) — which runs
+                fully offline/in-process today because no staging deployment
+                exists to point it at (see ``docs/operational-readiness.md``
+                OR-4). TODO once a staging ``DeployBackend``/``DeployFrontend``
+                pair exists for this pipeline: add a dedicated
+                ``E2eGate`` CodeBuild stage AFTER the staging deploy
+                completes and BEFORE the prod ``Approval`` action below,
+                running ``E2E_API_BASE_URL=https://staging-api.<domain>
+                E2E_AUTH_TOKEN=<staging test user token> pytest tests/e2e -m e2e``
+                against the real staging API — a failure there should block
+                prod promotion the same way a red unit-test run blocks today.
+                Not built here: this is a documentation note, not a pipeline
+                change (no staging stage exists yet to gate).
     Approval -> (PROD ONLY) a manual approval action gating the deploys. Staging
                 deploys automatically; prod waits for a human.
     DeployBackend  -> a CodeBuild project that runs ``alembic upgrade head``
