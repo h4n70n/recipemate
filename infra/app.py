@@ -152,7 +152,7 @@ queue_stack = QueueStack(
     openai_secret=secrets_stack.openai_secret,
     env_name=config.name,
 )
-auth_stack = AuthStack(app, f"{prefix}-Auth", env=cdk_env)
+auth_stack = AuthStack(app, f"{prefix}-Auth", env=cdk_env, env_name=config.name)
 cache_stack = CacheStack(app, f"{prefix}-Cache", env=cdk_env)
 # ApiStack reads DATABASE_URL parts, the OpenAI key, and the Flask SECRET_KEY
 # from Secrets Manager at runtime. Threading the ISecret references here

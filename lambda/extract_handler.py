@@ -106,6 +106,14 @@ class BadInputError(Exception):
     """
 
 
+#: Hard upper bound (bytes) on an image accepted into the extraction prompt
+#: (OWASP A04 — bound untrusted input before it reaches the LLM). 10 MiB is
+#: generous for a phone photo or screenshot but rules out a pathological
+#: upload turning into an oversized/expensive base64 vision payload. Enforced
+#: as a BadInputError (no retry — a bigger image will not get smaller).
+MAX_EXTRACTION_IMAGE_BYTES = 10 * 1024 * 1024
+
+
 # ---------------------------------------------------------------------------
 # Secrets
 # ---------------------------------------------------------------------------
@@ -266,10 +274,27 @@ def _download_image(bucket: str, s3_key: str) -> bytes:
     Any failure (missing object, access error, network) propagates to the
     caller; the handler treats a download failure as transient and re-raises
     so SQS retries.
+
+    Raises:
+        BadInputError: If the object exceeds
+            :data:`MAX_EXTRACTION_IMAGE_BYTES` (OWASP A04) — not retried, since
+            a larger image will not shrink on redelivery.
     """
     client = _get_s3_client()
     response = client.get_object(Bucket=bucket, Key=s3_key)
-    return response["Body"].read()
+    content_length = response.get("ContentLength")
+    if content_length is not None and content_length > MAX_EXTRACTION_IMAGE_BYTES:
+        raise BadInputError(
+            f"S3 object {s3_key} is {content_length} bytes, exceeding the "
+            f"{MAX_EXTRACTION_IMAGE_BYTES}-byte extraction limit"
+        )
+    body = response["Body"].read()
+    if len(body) > MAX_EXTRACTION_IMAGE_BYTES:
+        raise BadInputError(
+            f"S3 object {s3_key} body is {len(body)} bytes, exceeding the "
+            f"{MAX_EXTRACTION_IMAGE_BYTES}-byte extraction limit"
+        )
+    return body
 
 
 # ---------------------------------------------------------------------------

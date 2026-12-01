@@ -113,6 +113,25 @@ class Config:
     COGNITO_CLIENT_ID: str = os.environ.get("COGNITO_CLIENT_ID", "")
     COGNITO_REGION: str = os.environ.get("COGNITO_REGION", "us-east-2")
 
+    # CORS (TASK-8.8 / OWASP A05). Explicit allow-list of web-client origins;
+    # no wildcard. Local/dev adds localhost so the Vite dev server and
+    # Docker-Compose frontend can call the API. Override via the
+    # comma-separated CORS_ALLOWED_ORIGINS env var when an environment needs a
+    # different set (e.g. a staging subdomain).
+    _default_cors_origins = (
+        "https://recipemate.me,https://www.recipemate.me,"
+        "https://api.recipemate.me,"
+        "http://localhost:3000,http://localhost:5173,"
+        "http://127.0.0.1:3000,http://127.0.0.1:5173"
+    )
+    CORS_ALLOWED_ORIGINS: list[str] = [
+        origin.strip()
+        for origin in os.environ.get(
+            "CORS_ALLOWED_ORIGINS", _default_cors_origins
+        ).split(",")
+        if origin.strip()
+    ]
+
 
 class LocalConfig(Config):
     """Local development configuration using Docker Compose services."""
