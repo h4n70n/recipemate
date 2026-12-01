@@ -132,15 +132,40 @@ staging run (`[~]` above).
 
 ## OR-4 — End-to-end tests
 
-`tests/` has unit/integration suites (auth, recipes, search, cooks, services,
-lambda) but no end-to-end suite exercising a real deployed stack.
+`tests/e2e/test_critical_path.py` now exists and covers the critical path
+end to end: sign-in → create recipe → presigned upload → extract (mocked
+OpenAI, polled extraction-status) → heuristic search → LLM search (mocked) →
+cook log → `cook_count`/`avg_rating` recalculation (verified through the
+public `GET /recipes/{id}` read path). Cleanup: in-process mode discards
+everything with the per-test in-memory SQLite database; real mode deletes the
+recipe it created in a `finally` block.
+
+**No staging deployment exists yet** (OR-1 through OR-3's staging legs are
+code/infra only; nothing has been `cdk deploy`'d), so hitting a staging base
+URL today is not possible. The suite is written in two modes selected by one
+env var, so the exact same assertions it will run against staging later are
+already running in CI today:
+
+- **Today**: `E2E_API_BASE_URL` unset → runs fully offline in-process (Flask
+  test client, in-memory SQLite, mocked OpenAI/SQS/S3/Redis), following this
+  repo's standard integration-test fixture pattern. This is what the
+  pipeline's existing `pytest` Test stage already runs.
+- **Once staging exists**: set `E2E_API_BASE_URL` (e.g.
+  `https://api.recipemate.me`) and `E2E_AUTH_TOKEN` (a real Cognito token for
+  a dedicated staging test user) → the same walk runs over real HTTP via
+  `requests`, polling `extraction-status` with a 60s timeout instead of
+  completing extraction synchronously.
 
 Tasks:
-- [ ] Add `tests/e2e/` running against the staging API base URL.
-- [ ] Cover the critical paths: Cognito sign-in → create recipe → presigned
+- [x] Add `tests/e2e/` — runs offline today; pointable at a staging API base
+      URL via `E2E_API_BASE_URL` once staging exists.
+- [x] Cover the critical paths: sign-in → create recipe → presigned
       upload → extract (poll `extraction-status`) → search (heuristic + LLM) →
       cook log → rating recalculation.
-- [ ] Use a dedicated staging test user; clean up created records.
+- [x] Clean up created records (in-process: discarded with the SQLite
+      database; real mode: explicit delete in a `finally` block). A dedicated
+      staging test user is deferred to when `E2E_AUTH_TOKEN` is first minted
+      for a real staging account — there is no staging Cognito pool yet.
 - [ ] Wire into the pipeline (OR-3) as a post-deploy-to-staging gate before the
       prod approval.
 
